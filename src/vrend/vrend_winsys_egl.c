@@ -316,7 +316,7 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
       EGL_ALPHA_SIZE, 0,
       EGL_NONE,
    };
-   static const EGLint ctx_att[] = {
+   EGLint ctx_att[] = {
       EGL_CONTEXT_CLIENT_VERSION, 2,
       EGL_NONE
    };
@@ -333,8 +333,10 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
    if (!egl)
       return NULL;
 
-   if (gles)
-      conf_att[3] = EGL_OPENGL_ES2_BIT;
+   if (gles) {
+      conf_att[3] = EGL_OPENGL_ES3_BIT;
+      ctx_att[1] = 3;
+   }
 
    if (surfaceless)
       conf_att[1] = EGL_PBUFFER_BIT;

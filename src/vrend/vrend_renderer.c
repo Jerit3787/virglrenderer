@@ -931,6 +931,21 @@ static inline bool vrend_format_can_multisample(enum virgl_formats format)
    return tex_conv_table[format].flags & VIRGL_TEXTURE_CAN_MULTISAMPLE;
 }
 
+/* Metal-backed GL (including ANGLE's GLES 3.0 backend) exposes multisampled
+ * renderbuffer support but cannot create multisample texture objects.  Guest
+ * Mesa/virgl only knows a resource's sample count, not whether the host backs
+ * it with a texture or renderbuffer, so silently allocate multisampled
+ * resources as single-sample textures.  Guest-side MSAA resolves still work
+ * (they become plain blits/copies host-side); visual quality matches a
+ * 1-sample target, but WebGL/Canvas/Chrome initialize and render correctly. */
+static bool vrend_msaa_downgrade_enabled(void)
+{
+   if (has_feature(feat_storage_multisample))
+      return false;
+   const char *renderer = (const char *)glGetString(GL_RENDERER);
+   return renderer && strstr(renderer, "Metal");
+}
+
 static inline bool vrend_format_can_render(enum virgl_formats format)
 {
    return tex_conv_table[format].bindings & VIRGL_BIND_RENDER_TARGET;
@@ -993,6 +1008,11 @@ static GLuint vrend_resource_get_internal_format_override(const struct vrend_res
     * TODO: perhaps this can be generalized to all alpha-less formats?
     */
    const enum virgl_formats format = res->base.format;
+#ifdef ENABLE_METAL
+   /* Metal has no 24bpp or 48bpp formats, these textures do have an X channel */
+   if (res->metal_native)
+      return GL_NONE;
+#endif
    if (has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE)) {
       switch (format) {
       case VIRGL_FORMAT_B8G8R8X8_UNORM:
@@ -2429,7 +2449,9 @@ int vrend_create_surface(struct vrend_context *ctx,
    surf->first_layer = first_layer;
    surf->last_layer = last_layer;
    surf->gl_id = res->gl_id;
-   surf->nr_samples = nr_samples;
+   /* Resources were downgraded to single-sample textures on Metal; make sure
+    * framebuffer attachment doesn't try implicit-MSAA/texture-multisample paths. */
+   surf->nr_samples = (nr_samples > 1 && vrend_msaa_downgrade_enabled()) ? 0 : nr_samples;
 
    if (!has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER) &&
          has_bit(res->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
@@ -8244,7 +8266,8 @@ static int check_resource_valid(const struct vrend_renderer_resource_create_args
 
    /* only texture 2d and 2d array can have multiple samples */
    if (args->nr_samples > 1) {
-      if (!vrend_format_can_multisample(args->format)) {
+      if (!vrend_format_can_multisample(args->format) &&
+          !vrend_msaa_downgrade_enabled()) {
          snprintf(errmsg, 256, "Unsupported multisample texture format %s",
                   util_format_name(args->format));
          return -1;
@@ -8771,6 +8794,10 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
    if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
       return;
 
+   /* A CAMetalLayer can't present this format, and ANGLE doesn't upload to it */
+   if (format == VIRGL_FORMAT_B5G6R5_UNORM)
+      return;
+
    if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
       goto fail;
 
@@ -8890,6 +8917,15 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
       image_oes = gr->egl_image;
    }
 
+   if (pr->nr_samples > 1 && vrend_msaa_downgrade_enabled()) {
+      /* Metal-backed GL has no multisample textures: bind/allocate as a regular
+       * single-sample texture from the very start (the GL texture object's type is
+       * fixed by its first bind target). */
+      virgl_debug("[VREND] Metal backend: MSAA texture requested (samples=%d, target=0x%x), downgrading to non-MSAA\n",
+                  pr->nr_samples, pr->target);
+      pr->nr_samples = 0;
+   }
+
    gr->target = tgsitargettogltarget(pr->target, pr->nr_samples);
    gr->storage_bits |= VREND_STORAGE_GL_TEXTURE;
 
@@ -8950,19 +8986,7 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
       }
 
       if (pr->nr_samples > 1) {
-         /* Metal backend (macOS): Silently downgrade MSAA to non-MSAA when not supported.
-          * gl=es mode (ANGLE) handles MSAA correctly, so only apply this workaround
-          * for desktop GL where Metal backend doesn't support multisampled textures. */
-         const char *renderer_str = (const char *)glGetString(GL_RENDERER);
-         bool is_metal_backend = (renderer_str && strstr(renderer_str, "Metal"));
-         
-         if (is_metal_backend && !vrend_state.use_gles && !has_feature(feat_storage_multisample)) {
-            /* Metal backend: No MSAA support, downgrade to regular texture */
-            virgl_debug("[VREND] Metal backend: MSAA texture requested (samples=%d, target=0x%x), downgrading to non-MSAA\n",
-                        pr->nr_samples, gr->target);
-            gr->target = (gr->target == GL_TEXTURE_2D_MULTISAMPLE) ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY;
-            pr->nr_samples = 0;
-         } else if (format_can_texture_storage) {
+         if (format_can_texture_storage) {
             if (gr->target == GL_TEXTURE_2D_MULTISAMPLE) {
                glTexStorage2DMultisample(gr->target, pr->nr_samples,
                                          internalformat, pr->width0, pr->height0,
@@ -13147,20 +13171,6 @@ angle_done:
    caps->v1.max_samples = vrend_renderer_query_multisample_caps(caps->v1.max_samples, &caps->v2);
    virgl_debug("[VREND CAPS] After query_multisample_caps: max_samples=%u\n", caps->v1.max_samples);
    
-   /* For macOS Metal backend: Override to max_samples=1 to trigger Mesa's fake_sw_msaa.
-    * Even though MSAA tests confirm 4 samples work, Mesa's format queries can't verify
-    * multisample support, causing MaxSamples=0. Reporting 1 triggers fake_sw_msaa workaround.
-    * Apply to both desktop GL and GLES (ANGLE) modes. */
-   const char *version = (const char *)glGetString(GL_VERSION);
-   bool is_metal = (version && strstr(version, "Metal"));
-   bool is_angle = (version && strstr(version, "ANGLE"));
-   if ((is_metal || is_angle) && caps->v1.max_samples > 1) {
-      virgl_debug("[VREND CAPS] %s backend: Overriding max_samples %u -> 1 for fake_sw_msaa\n", 
-                  is_angle ? "ANGLE" : "Metal",
-                  caps->v1.max_samples);
-      caps->v1.max_samples = 1;
-   }
-
    caps->v2.capability_bits |= VIRGL_CAP_TGSI_INVARIANT | VIRGL_CAP_SET_MIN_SAMPLES |
                                VIRGL_CAP_TGSI_PRECISE | VIRGL_CAP_APP_TWEAK_SUPPORT;
 
