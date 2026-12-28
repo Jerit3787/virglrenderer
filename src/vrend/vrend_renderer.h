@@ -36,6 +36,7 @@
 #include "vrend_winsys_gbm.h"
 #else
 #define VIRGL_GBM_MAX_PLANES 4
+#define VREND_MAX_YUV_PLANES 3
 #endif
 #include "virgl_hw.h"
 #include <epoxy/gl.h>
@@ -107,6 +108,9 @@ struct vrend_resource {
    uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
    void *gbm_bo, *egl_image;
    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
+   /* YUV without GBM: a texture for each plane, the first is also gl_id */
+   GLuint plane_gl_id[VREND_MAX_YUV_PLANES];
+   uint64_t planes_submit; /* the submit that last updated the planes */
 #ifdef WIN32
    ID3D11Texture2D *d3d_tex2d;
 #endif
@@ -256,6 +260,8 @@ void vrend_clear_surface(struct vrend_context *ctx,
                          unsigned dstx, unsigned dsty,
                          unsigned width, unsigned height,
                          bool render_condition_enabled);
+
+void vrend_renderer_begin_submit(void);
 
 int vrend_draw_vbo(struct vrend_context *ctx,
                    const struct pipe_draw_info *info,

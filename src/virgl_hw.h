@@ -387,6 +387,11 @@ enum virgl_formats {
    VIRGL_FORMAT_ASTC_12x12_SRGB         = 306,
 
    VIRGL_FORMAT_R10G10B10X2_UNORM       = 308,
+   /* Not in Mesa: video frames for hosts without GBM. The host has a texture for each plane,
+    * the guest converts the colors. Only a patched minigbm asks for them. */
+   VIRGL_FORMAT_SPLIT_NV12              = 309,
+   VIRGL_FORMAT_SPLIT_YV12              = 310,
+
    VIRGL_FORMAT_A4B4G4R4_UNORM          = 311,
 
    VIRGL_FORMAT_R8_SRGB                 = 312,

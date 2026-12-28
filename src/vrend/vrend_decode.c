@@ -2057,6 +2057,8 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
 
 #define TRANSFER_HEADER_SIZE 4096
 
+   vrend_renderer_begin_submit();
+
    bret = vrend_hw_switch_context(gdctx->grctx, true);
    if (bret == false)
       return EINVAL;
