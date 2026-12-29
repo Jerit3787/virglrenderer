@@ -57,6 +57,12 @@ vkr_ring_init_control(struct vkr_ring *ring, const struct vkr_ring_layout *layou
    return true;
 }
 
+/* how often an idle ring looks for commands by itself */
+#define VKR_RING_MIN_NAP_MS 4
+#define VKR_RING_MAX_NAP_MS 256
+/* how long a notification may take before it counts as lost */
+#define VKR_RING_LATE_NOTIFY_MS 50
+
 static void
 vkr_ring_store_head(struct vkr_ring *ring, uint32_t ring_head)
 {
@@ -280,12 +286,39 @@ vkr_ring_thread(void *arg)
       if (wait) {
          TRACE_SCOPE("ring idle");
 
+         /* The driver notifies an idle ring just once and then waits for good, so
+          * a notification that gets lost would hang it. Look for commands from
+          * time to time as well, less and less often.
+          */
+         uint32_t nap_ms = VKR_RING_MIN_NAP_MS;
+         bool late = false;
          mtx_lock(&ring->mutex);
          while (ring->started && !ring->pending_notify) {
-            ret = cnd_wait(&ring->cond, &ring->mutex);
-            if (ret != thrd_success) {
-               vkr_log("%s: ring idle cnd_wait has failed(%d)", __func__, ret);
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += nap_ms * 1000000l;
+            until.tv_sec += until.tv_nsec / 1000000000l;
+            until.tv_nsec %= 1000000000l;
+
+            ret = cnd_timedwait(&ring->cond, &ring->mutex, &until);
+            if (ret == thrd_busy) {
+               ret = 0;
+               if (ring->buffer.cur == vkr_ring_load_tail(ring)) {
+                  late = false;
+                  nap_ms = MIN2(nap_ms * 2, VKR_RING_MAX_NAP_MS);
+               } else if (!late) {
+                  /* the notification should be on its way */
+                  late = true;
+                  nap_ms = VKR_RING_LATE_NOTIFY_MS;
+               } else {
+                  vkr_log("ring had commands but no notification in %d ms",
+                          VKR_RING_LATE_NOTIFY_MS);
+                  break;
+               }
+            } else if (ret != thrd_success) {
+               vkr_log("%s: ring idle cnd_timedwait has failed(%d)", __func__, ret);
                ret = -EINVAL;
+               mtx_unlock(&ring->mutex);
                goto out;
             }
          }
