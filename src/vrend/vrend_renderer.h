@@ -111,6 +111,10 @@ struct vrend_resource {
    /* YUV without GBM: a texture for each plane, the first is also gl_id */
    GLuint plane_gl_id[VREND_MAX_YUV_PLANES];
    uint64_t planes_submit; /* the submit that last updated the planes */
+   /* For shared textures without GBM, whose contents may only be in the guest's memory */
+   bool host_written; /* drawn to or otherwise written on the host: the guest's memory is old */
+   bool guest_sent; /* the guest has sent all of its memory at least once */
+   uint64_t guest_submit; /* the last submit for which the texture has what the guest's memory has */
 #ifdef WIN32
    ID3D11Texture2D *d3d_tex2d;
 #endif

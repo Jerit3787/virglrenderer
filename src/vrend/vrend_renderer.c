@@ -2511,6 +2511,7 @@ int vrend_create_surface(struct vrend_context *ctx,
    /* Resources were downgraded to single-sample textures on Metal; make sure
     * framebuffer attachment doesn't try implicit-MSAA/texture-multisample paths. */
    surf->nr_samples = (nr_samples > 1 && vrend_msaa_downgrade_enabled()) ? 0 : nr_samples;
+   res->host_written = true;
 
    if (!has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER) &&
          has_bit(res->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
@@ -4059,6 +4060,8 @@ int vrend_set_single_image_view(struct vrend_context *ctx,
       iview->vformat = format;
       iview->format = tex_conv_table[format].internalformat;
       iview->access = access;
+      if (access & PIPE_IMAGE_ACCESS_WRITE)
+         res->host_written = true;
       ctx->sub->images_used_mask[shader_type] |= (1u << index);
    } else {
       vrend_resource_reference(&iview->texture, NULL);
@@ -5100,6 +5103,7 @@ int vrend_clear_texture(struct vrend_context* ctx,
    if (!has_feature(feat_clear_texture)) {
       return EINVAL;
    }
+   res->host_written = true;
 
    /* 32-bit BGRA resources are always reordered to RGBA ordering before
     * submission to the host driver. Reorder red/blue color bytes in
@@ -5482,6 +5486,48 @@ static void vrend_refresh_yuv(struct vrend_resource *res)
    vrend_renderer_transfer_yuv(res, res->iov, res->num_iovs, &box);
 }
 
+static bool check_iov_bounds(struct vrend_resource *res,
+                             const struct vrend_transfer_info *info,
+                             const struct iovec *iov, int num_iovs);
+static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+                                             struct vrend_resource *res,
+                                             const struct iovec *iov, int num_iovs,
+                                             const struct vrend_transfer_info *info);
+
+/* A guest that shares a buffer between programs expects the GPU to read the memory itself: Android's
+ * windows that are drawn by the CPU, such as its permission dialogs, are never sent. With GBM that
+ * is so; here the texture must be updated before it is read, unless the host has written to it.
+ * Buffers that aren't meant for the CPU to write to are left alone once the guest has sent them. */
+static bool vrend_guest_has_contents(const struct vrend_resource *res)
+{
+   return has_bit(res->base.bind, VIRGL_BIND_SHARED) && !res->host_written &&
+          (!res->guest_sent || (res->base.bind & (VIRGL_BIND_MINIGBM_SW_WRITE_OFTEN |
+                                                  VIRGL_BIND_MINIGBM_SW_WRITE_RARELY))) &&
+          res->iov && !res->gbm_bo && !res->plane_gl_id[0] &&
+          has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE) &&
+          res->base.target == PIPE_TEXTURE_2D && !res->base.last_level &&
+          res->base.nr_samples <= 1 && res->base.array_size <= 1;
+}
+
+/* Returns whether it changed the state of GL: the current program and the texture of the active unit.
+ * The guest can't rely on more than one update for each submit. */
+static bool vrend_refresh_from_guest(struct vrend_context *ctx, struct vrend_resource *res)
+{
+   if (res->guest_submit == vrend_state.submit_count || !vrend_guest_has_contents(res))
+      return false;
+
+   struct pipe_box box = {
+      .width = res->base.width0, .height = res->base.height0, .depth = 1,
+   };
+   const struct vrend_transfer_info info = { .box = &box };
+
+   res->guest_submit = vrend_state.submit_count;
+   if (!check_iov_bounds(res, &info, res->iov, res->num_iovs))
+      return false;
+   vrend_renderer_transfer_write_iov(ctx, res, res->iov, res->num_iovs, &info);
+   return true;
+}
+
 static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
                                               int shader_type,
                                               GLuint next_sampler_id)
@@ -5495,8 +5541,12 @@ static GLuint vrend_draw_bind_samplers_shader(struct vrend_sub_context *sub_ctx,
 
    u_foreach_bit(i, mask) {
       struct vrend_sampler_view *view = shader_view->views[i];
-      if (view && view->texture && view->texture->plane_gl_id[0])
+      if (!view || !view->texture)
+         continue;
+      if (view->texture->plane_gl_id[0])
          vrend_refresh_yuv(view->texture);
+      else if (vrend_refresh_from_guest(sub_ctx->parent, view->texture))
+         vrend_use_program(sprog);
    }
 
    while (mask) {
@@ -10641,8 +10691,22 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
 
    switch (transfer_mode) {
    case VIRGL_TRANSFER_TO_HOST:
+      if (iov != res->iov) {
+         res->host_written = true;
+      } else if (!info->level && !info->box->x && !info->box->y &&
+                 info->box->width == (int)res->base.width0 &&
+                 info->box->height == (int)res->base.height0) {
+         res->guest_sent = true;
+         res->guest_submit = vrend_state.submit_count + 1;
+      }
       return vrend_renderer_transfer_write_iov(ctx, res, iov, num_iovs, info);
    case VIRGL_TRANSFER_FROM_HOST:
+      /* Don't replace a picture that the guest never sent with an empty texture. */
+      if (!res->guest_sent && vrend_guest_has_contents(res)) {
+         if (iov == res->iov)
+            return 0;
+         vrend_refresh_from_guest(ctx, res);
+      }
       return vrend_renderer_transfer_send_iov(ctx, res, iov, num_iovs, info);
 
    default:
@@ -10722,6 +10786,7 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
    }
 #endif
 
+   res->host_written = true;
    return vrend_renderer_transfer_write_iov(ctx, res, info->iovec, info->iovec_cnt, info);
 
 }
@@ -10868,6 +10933,7 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
       return EINVAL;
    }
+   dst_res->host_written = true;
 
 #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (dst_res->gbm_bo && !TRANSFER_NO_GBM_MAPPING(info)) {
@@ -10975,6 +11041,7 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
    }
 #endif
 
+   vrend_refresh_from_guest(ctx, src_res);
    return vrend_renderer_transfer_send_iov(ctx, src_res, dst_res->iov,
                                            dst_res->num_iovs, info);
 }
@@ -11468,6 +11535,9 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
                                    src_level,
                                    util_format_name(dst_res->base.format), dst_res->base.nr_samples,
                                    dstx, dsty, dstz);
+
+   vrend_refresh_from_guest(ctx, src_res);
+   dst_res->host_written = true;
 
    if (src_res->base.target == PIPE_BUFFER && dst_res->base.target == PIPE_BUFFER) {
       /* do a buffer copy */
@@ -12039,6 +12109,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
                                  info->dst.box.depth);
       return;
    }
+
+   vrend_refresh_from_guest(ctx, src_res);
+   dst_res->host_written = true;
 
    if (info->render_condition_enable == false)
       vrend_pause_render_condition(ctx, true);
