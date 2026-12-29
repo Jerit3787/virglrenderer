@@ -500,6 +500,10 @@ struct vrend_linked_shader_program {
    uint32_t gles_use_query_texturelevel_mask;
 
    bool reads_drawid;
+
+   /* the host could not link this program: there is no GL program, and
+    * draws that use it are skipped */
+   bool refused;
 };
 
 struct vrend_shader {
@@ -2278,12 +2282,14 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
          glDeleteProgramPipelines(1, &pipeline_id);
       } else {
          glDeleteProgram(prog_id);
+         prog_id = 0;
       }
 
-      free(sprog);
-
       /* dump shaders */
-      vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
+      if (separable) {
+         free(sprog);
+         vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
+      }
       vrend_shader_dump(vs);
       if (tcs)
          vrend_shader_dump(tcs);
@@ -2292,7 +2298,17 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
       if (gs)
          vrend_shader_dump(gs);
       vrend_shader_dump(fs);
-      return NULL;
+      if (separable)
+         return NULL;
+
+      /* One program that the host can't link must not stop everything that the
+       * guest context draws from then on: a guest's browser draws its whole
+       * desktop and all web pages with one context. Like a native GL driver,
+       * skip only the draws that use the program. Remember it, so that not
+       * every draw tries to link it again. */
+      virgl_error("Skipping draws with a program that does not link: %s\n",
+                  sub_ctx->parent->debug_name);
+      sprog->refused = true;
    }
 
    if (separable) {
@@ -2341,6 +2357,9 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
    sprog->virgl_block_bind = GL_INVALID_INDEX;
    sprog->ubo_sysval_buffer_id = GL_INVALID_INDEX;
    sprog->sysvalue_data_cookie = UINT32_MAX;
+
+   if (sprog->refused)
+      return sprog;
 
    vrend_use_program(sprog);
 
@@ -5950,6 +5969,7 @@ vrend_inject_tcs(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_patch)
 
 enum select_program_result {
     PROGRAMM_ERROR,
+    PROGRAMM_REFUSED,
     PROGRAMM_NO_CHANGE,
     PROGRAMM_NEW
 };
@@ -6076,7 +6096,11 @@ vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_pat
                                    separable);
          if (!prog)
             return PROGRAMM_ERROR;
+         if (prog->refused)
+            return PROGRAMM_REFUSED;
          prog->gles_use_query_texturelevel_mask = gles_emulate_query_texture_levels_mask;
+      } else if (prog->refused) {
+         return PROGRAMM_REFUSED;
       } else if (separable) {
           /* UBO block bindings are reset to zero if the programs are
            * re-linked.  With separable shaders, the program can be relinked
@@ -6265,6 +6289,9 @@ int vrend_draw_vbo(struct vrend_context *ctx,
    if (sub_ctx->shader_dirty || sub_ctx->swizzle_output_rgb_to_bgr ||
        sub_ctx->needs_manual_srgb_encode_bitmask || sub_ctx->vbo_dirty)
       program_select_result = vrend_select_program(sub_ctx, info->vertices_per_patch);
+
+   if (program_select_result == PROGRAMM_REFUSED)
+      return 0;
 
    if (!sub_ctx->prog || program_select_result == PROGRAMM_ERROR) {
       virgl_error("Dropping rendering due to missing shaders: %s\n", ctx->debug_name);
@@ -13862,8 +13889,15 @@ angle_done:
     *
     * Now we send the "correct" value, to ensure good behavior from old guest
     * drivers, but it is not "useful" for any other purpose.
+    *
+    * Guests do pass it on as GL_MAX_TEXTURE_IMAGE_UNITS and
+    * GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS. If it is more than the host has
+    * (ANGLE on Metal: 16), programs that use it don't link.
     */
-   caps->v2.max_texture_samplers = PIPE_MAX_SAMPLERS;
+   GLint fs_units = 0, vs_units = 0;
+   glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &fs_units);
+   glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &vs_units);
+   caps->v2.max_texture_samplers = MIN3(PIPE_MAX_SAMPLERS, fs_units, vs_units);
 
    if (has_feature(feat_ubo)) {
       glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &max);
