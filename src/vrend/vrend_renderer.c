@@ -391,6 +391,10 @@ struct global_renderer_state {
 
    uint64_t features[feat_last / 64 + 1];
 
+   /* staging buffer for large texture uploads */
+   GLuint upload_buffer;
+   GLsizeiptr upload_buffer_size;
+
    bool finishing : 1;
    bool use_gles : 1;
    bool use_core_profile : 1;
@@ -409,6 +413,9 @@ struct global_renderer_state {
    bool native_share_texture : 1;
    bool gbm_layout_feat : 1;
 };
+
+/* Uploads of at least this many bytes go through vrend_state.upload_buffer */
+#define VREND_UPLOAD_BUFFER_MIN (64 * 1024)
 
 struct sysval_uniform_block {
    GLfloat clipp[VIRGL_NUM_CLIP_PLANES][4];
@@ -8068,6 +8075,17 @@ fail:
    return EINVAL;
 }
 
+static void vrend_free_upload_buffer(void)
+{
+   if (!vrend_state.upload_buffer)
+      return;
+
+   vrend_clicbs->make_current(vrend_state.ctx0->sub->gl_context);
+   glDeleteBuffers(1, &vrend_state.upload_buffer);
+   vrend_state.upload_buffer = 0;
+   vrend_state.upload_buffer_size = 0;
+}
+
 void
 vrend_renderer_fini(void)
 {
@@ -8085,6 +8103,7 @@ vrend_renderer_fini(void)
    vrend_video_fini();
 #endif
 
+   vrend_free_upload_buffer();
    vrend_destroy_context(vrend_state.ctx0);
 
    vrend_state.current_ctx = NULL;
@@ -9674,6 +9693,92 @@ static void vrend_collapse_data_r16g16b16x16(uint64_t size, void *data) {
    }
 }
 
+/* Upload a 2D box through a buffer object that is kept: guest memory is copied
+ * once, whatever number of pieces it comes in, and the GPU does the rest.
+ * Drivers may allocate fresh memory for each upload from a client pointer,
+ * which takes longer than the copying itself for a picture of screen size.
+ * Returns false if nothing was uploaded and the usual way has to be taken. */
+static bool vrend_upload_2d_through_buffer(const struct vrend_resource *res,
+                                           const struct iovec *iov, int num_iovs,
+                                           const struct vrend_transfer_info *info,
+                                           uint32_t stride, int elsize,
+                                           GLenum glformat, GLenum gltype)
+{
+   const size_t row_size = (size_t)info->box->width * elsize;
+   const GLsizeiptr size = row_size * info->box->height;
+   size_t offset = info->offset;
+   size_t done = 0;
+   char *data;
+
+   if (!vrend_state.upload_buffer)
+      glGenBuffers(1, &vrend_state.upload_buffer);
+   glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, vrend_state.upload_buffer);
+   if (vrend_state.upload_buffer_size < size) {
+      glBufferData(GL_PIXEL_UNPACK_BUFFER, size, NULL, GL_STREAM_DRAW);
+      vrend_state.upload_buffer_size = size;
+   }
+
+   /* The GPU may still read an earlier picture: invalidating gives other memory */
+   data = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, size,
+                           GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+   if (!data) {
+      /* also if there is no memory for the buffer */
+      glDeleteBuffers(1, &vrend_state.upload_buffer);
+      vrend_state.upload_buffer = 0;
+      vrend_state.upload_buffer_size = 0;
+      for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {}
+      return false;
+   }
+
+   for (int y = 0; y < info->box->height; y++) {
+      size_t left = row_size;
+
+      while (left && num_iovs > 0) {
+         if (offset >= iov->iov_len) {
+            offset -= iov->iov_len;
+            iov++;
+            num_iovs--;
+            continue;
+         }
+         const size_t len = MIN2(left, iov->iov_len - offset);
+         memcpy(data + done, (const char *)iov->iov_base + offset, len);
+         done += len;
+         offset += len;
+         left -= len;
+      }
+      offset += stride - row_size;
+   }
+
+   if (glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) && done == (size_t)size) {
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      glTexSubImage2D(res->target, info->level, info->box->x, info->box->y,
+                      info->box->width, info->box->height, glformat, gltype, NULL);
+   } else {
+      done = 0;
+   }
+   glBindBufferARB(GL_PIXEL_UNPACK_BUFFER, 0);
+   return done != 0;
+}
+
+/* Whether the data can go to the texture as it is, and is large enough */
+static bool vrend_can_upload_through_buffer(const struct vrend_resource *res,
+                                            const struct vrend_transfer_info *info,
+                                            uint32_t stride, int elsize)
+{
+   return vrend_state.use_gles &&
+          res->target == GL_TEXTURE_2D &&
+          info->box->depth == 1 &&
+          !res->y_0_top &&
+          !util_format_is_compressed(res->base.format) &&
+          !util_format_is_depth_or_stencil(res->base.format) &&
+          vrend_resource_get_internal_format_override(res) == GL_NONE &&
+          (!vrend_format_is_bgra(res->base.format) ||
+           vrend_resource_uploads_bgra_directly(res)) &&
+          tex_conv_table[res->base.format].glformat != 0 &&
+          (uint64_t)info->box->width * elsize <= stride &&
+          (uint64_t)info->box->width * info->box->height * elsize >= VREND_UPLOAD_BUFFER_MIN;
+}
+
 static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
                                              struct vrend_resource *res,
                                              const struct iovec *iov, int num_iovs,
@@ -9769,6 +9874,23 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
           send_size *= info->box->depth;
       else if (need_temp && info->box->depth != 1)
          return EINVAL;
+
+      if (vrend_can_upload_through_buffer(res, info, stride, elsize)) {
+         const GLenum format = vrend_resource_uploads_bgra_directly(res) ?
+                               GL_BGRA : tex_conv_table[res->base.format].glformat;
+
+         glBindTexture(res->target, res->gl_id);
+         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+         const bool done = vrend_upload_2d_through_buffer(res, iov, num_iovs, info, stride, elsize,
+                                                          format, tex_conv_table[res->base.format].gltype);
+         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+         if (done) {
+            if (info->level < VR_MAX_TEXTURE_2D_LEVELS)
+               res->mipmap_offsets[info->level] = info->offset -
+                  ((int64_t)info->box->y * stride + (int64_t)info->box->x * elsize);
+            return 0;
+         }
+      }
 
       if (need_temp) {
          /* functions like glCompressedTexSubImage3D only support
@@ -14161,6 +14283,7 @@ void vrend_renderer_reset(void)
    vrend_free_fences();
    vrend_blitter_fini();
 
+   vrend_free_upload_buffer();
    vrend_destroy_context(vrend_state.ctx0);
 
    vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
