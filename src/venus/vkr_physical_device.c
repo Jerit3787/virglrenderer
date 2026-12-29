@@ -165,6 +165,21 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
    vk->GetPhysicalDeviceProperties2(handle, &props2);
 }
 
+/* ANGLE requires lazily allocated memory for the multisampled images behind
+ * EXT_multisampled_render_to_texture if any memory type has it, and fails if
+ * the image can't use it.  MoltenVK has such a type, but not for images with
+ * VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, which ANGLE's have.  Don't advertise it;
+ * the type stays, so that the memoryTypeBits of the host remain valid.
+ */
+static void
+vkr_hide_lazily_allocated_memory(UNUSED VkPhysicalDeviceMemoryProperties *props)
+{
+#ifdef __APPLE__
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++)
+      props->memoryTypes[i].propertyFlags &= ~VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+#endif
+}
+
 static void
 vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_dev)
 {
@@ -172,6 +187,7 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
 
    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+   vkr_hide_lazily_allocated_memory(&physical_dev->memory_properties);
 
    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
     * assume any VkDeviceMemory with the memory type can be made external and
@@ -753,6 +769,7 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
                                              args->pMemoryProperties);
+      vkr_hide_lazily_allocated_memory(&args->pMemoryProperties->memoryProperties);
    }
 }
 
