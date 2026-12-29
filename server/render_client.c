@@ -57,6 +57,20 @@ render_client_detach_all_records(struct render_client *client)
    list_inithead(&client->context_records);
 }
 
+/* A socket that is sent over another socket and closed by the sender before the
+ * receiver has picked it up is only referenced by the message.  macOS may take
+ * such a socket for garbage and disconnect it, and the new context then fails
+ * at its first request.  Keep our reference until the client's next request:
+ * the client reads each reply before it sends another request.
+ */
+static void
+render_client_close_sent_fd(struct render_client *client)
+{
+   if (client->sent_fd >= 0)
+      close(client->sent_fd);
+   client->sent_fd = -1;
+}
+
 static void
 render_client_remove_record(struct render_client *client,
                             struct render_context_record *rec)
@@ -228,7 +242,7 @@ render_client_dispatch_create_context(struct render_client *client,
 
    ok = render_socket_send_reply_with_fds(&client->socket, &reply, sizeof(reply),
                                           &remote_fd, 1);
-   close(remote_fd);
+   client->sent_fd = remote_fd;
 
    return ok;
 }
@@ -288,6 +302,8 @@ render_client_dispatch(struct render_client *client)
    if (!render_socket_receive_request(&client->socket, &req, sizeof(req), &req_size))
       return false;
 
+   render_client_close_sent_fd(client);
+
    if (req.header.op >= RENDER_CLIENT_OP_COUNT) {
       render_log("invalid client op %d", req.header.op);
       return false;
@@ -311,6 +327,8 @@ render_client_destroy(struct render_client *client)
 {
    struct render_server *srv = client->server;
 
+   render_client_close_sent_fd(client);
+
    if (srv->state == RENDER_SERVER_STATE_SUBPROCESS) {
       assert(list_is_empty(&client->context_records));
    } else {
@@ -330,6 +348,7 @@ render_client_create(struct render_server *srv, int client_fd)
       return NULL;
 
    client->server = srv;
+   client->sent_fd = -1;
    render_socket_init(&client->socket, client_fd);
 
    list_inithead(&client->context_records);

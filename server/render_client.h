@@ -15,6 +15,10 @@ struct render_client {
    uint32_t init_flags;
 
    struct list_head context_records;
+
+   /* The end of the last context's socket that was sent to the client, or -1.
+    * See render_client_close_sent_fd. */
+   int sent_fd;
 };
 
 struct render_client *
